@@ -86,14 +86,11 @@ function ns.BuildForge(p, navigate)
     end)
     local targetNote = W.Text(p, "", 39, 371, 276, 47, 14, W.muted, "LEFT", true)
     W.Image(p, "Rule", 39, 424, 276, 14)
-    W.Image(p, "Raid", 38, 453, 76, 129)
-    W.Text(p, "Raid pack", 127, 448, 188, 27, 19, W.orchid)
-    W.Text(p, Engine.FORGE_COST .. " Dust each", 127, 476, 188, 23, 15, W.cream)
-    local forge = W.Button(p, "Forge raid pack", 127, 506, 188, 35, function()
-        local count, err = Engine.Forge(ns.Current())
-        refresh(count and "Raid pack forged. Open it in the shop." or err)
-    end)
-    W.Button(p, "View packs", 127, 549, 188, 35, function() navigate("packs") end)
+    W.Text(p, "Gear in use", 39, 449, 143, 28, 19, W.gold, "LEFT")
+    local protected = W.Text(p, "", 180, 449, 135, 28, 16, W.mint, "RIGHT")
+    W.Text(p, "Equipped gear stays safe. Upgrading a design improves every copy.",
+        39, 480, 276, 57, 14, W.muted, "LEFT", true)
+    W.Button(p, "View packs", 39, 549, 276, 36, function() navigate("packs") end)
 
     local function switch(toGear)
         if gear == toGear then return end
@@ -119,7 +116,8 @@ function ns.BuildForge(p, navigate)
     end)
 
     local focus = W.Frame(p, 370, 166, 548, 389)
-    local face = W.Card(focus, 0, 0, 265)
+    local face = W.Card(focus, 6, 0, 253)
+    local affinity = W.Text(focus, "", 0, 316, 265, 26, 14, W.mint)
     local role = W.Text(focus, "", 294, 0, 254, 26, 17, W.mint, "LEFT")
     local title = W.Text(focus, "", 294, 29, 254, 36, 23, W.cream, "LEFT")
     local segments = {}
@@ -145,7 +143,7 @@ function ns.BuildForge(p, navigate)
     local power, guard = stat("Power", 133), stat("Guard", 173)
     W.Image(focus, "Rule", 290, 223, 258, 15)
     local equipment = W.Text(focus, "", 294, 246, 254, 23, 14, W.muted, "LEFT")
-    local partner = W.Text(focus, "", 294, 272, 254, 46, 17, W.gold, "LEFT", true)
+    local partner = W.Text(focus, "", 294, 269, 254, 62, 15, W.gold, "LEFT", true)
 
     local single = W.Button(focus, "", 0, 350, 265, 39, function()
         local amount, err = Engine.Salvage(ns.Current(), selected, 1)
@@ -181,10 +179,12 @@ function ns.BuildForge(p, navigate)
         confirmation:SetShown(pending ~= nil)
         if pending then
             question:SetText("Dust " .. pending.n .. (pending.n == 1 and " extra" or " extras") .. " for " .. pending.dust .. " Dust?")
-            warning:SetText(pending.keep and "Keep up to two copies of each card. Dusting is permanent." or
-                "Only the original of each card will remain. Dusting is permanent.")
+            warning:SetText(pending.keep and "Keep one spare per design if available. Dusting is permanent." or
+                "This spends all upgrade spares. Worn copies stay equipped.")
         end
-        forge:Available(db.dust >= Engine.FORGE_COST)
+        local worn = 0
+        for id in pairs(db.equipped) do worn = worn + Engine.GearCount(db, id) end
+        protected:SetText(worn .. " equipped")
 
         if gear == nil then gear = Engine.Stats(db) == 0 and Engine.Stats(db, true) > 0 end
         owned, index = {}, nil
@@ -210,13 +210,16 @@ function ns.BuildForge(p, navigate)
         local targeted = current ~= nil and current == card
         target.label:SetText(targeted and "Clear target" or "Target duplicate")
         target.label:SetTextColor(unpack(targeted and W.mint or W.cream))
-        target:Available(targeted or (card ~= nil and Engine.UpgradeCost(db, selected) ~= nil))
+        target:Available(targeted or (card ~= nil and not card.raidOnly and Engine.UpgradeCost(db, selected) ~= nil))
         local opened = gear and db.gearOpened or db.opened
         local remaining = Engine.BONUS_EVERY - opened % Engine.BONUS_EVERY
         local bonus = gear and "gear" or "hero"
         local when = remaining == 1 and "next pack" or ("in " .. remaining .. " packs")
         if not card then
             targetNote:SetText("Collect a card first to target a matching extra.")
+        elseif card.raidOnly then
+            targetNote:SetText(gear and "Mythic weapons drop only from Raid weapon packs." or
+                "Mythic heroes drop only from Raid packs.")
         elseif not target:IsEnabled() then
             targetNote:SetText("This card is fully upgraded.")
         elseif current then
@@ -240,15 +243,37 @@ function ns.BuildForge(p, navigate)
             -- top of the currently equipped bonuses returned above.
             power(atk, gear and level % 2 or 1, cost)
             guard(def, gear and (level + 1) % 2 or 1, cost)
-            local id = gear and Engine.Wearer(db, selected) or db.equipped[selected]
-            local other = Engine.Card(id)
-            equipment:SetText(gear and "Equipped by" or "Equipped gear")
-            partner:SetText(other and other.name or "None")
+            local spares = Engine.Spares(db, selected)
+            if gear then
+                local used = Engine.Used(db, selected)
+                local owner = Engine.Card(Engine.Wearer(db, selected))
+                local signature = ns.Sets[card.owner]
+                local stat = card.job == "Tank" and "Guard" or "Power"
+                affinity:SetText(signature and (signature.name .. "   •   " .. Engine.Card(card.owner).name)
+                    or (card.job .. " bonus    +1 " .. stat))
+                equipment:SetText(card.slot .. "   •   " .. used .. " worn   /   " .. spares .. " spare")
+                local extra = used > 1 and (" and " .. (used - 1) .. " more") or ""
+                partner:SetText(owner and ("On " .. owner.name .. extra) or "Not equipped")
+            else
+                local names, set = {}, db.equipped[selected] or {}
+                local extraPower, extraGuard, matched, count = Engine.Bonuses(db, selected)
+                local signature = ns.Sets[selected]
+                local progress = signature and (signature.name .. " " .. count .. "/4") or (card.job .. " " .. matched .. "/4")
+                affinity:SetText(progress .. "   •   +" .. extraPower .. " Power   +" .. extraGuard .. " Guard")
+                for _, slot in ipairs(ns.Slots) do
+                    local item = Engine.Card(set[slot])
+                    if item then names[#names + 1] = item.name end
+                end
+                equipment:SetText("Equipped gear    " .. #names .. " / " .. #ns.Slots)
+                partner:SetText(#names > 0 and table.concat(names, ", ") or "None")
+            end
             single.label:SetText("Dust one extra (+" .. Engine.DUST[card.rarity] .. " Dust)")
-            single:Available(amount > 1)
+            single:Available(spares > 0)
             upgrade.label:SetText(cost and ("Upgrade (1 extra + " .. cost .. " Dust)") or "Max level")
-            upgrade:Available(cost ~= nil and amount > 1 and db.dust >= cost)
-            if cost and amount == 1 then
+            upgrade:Available(cost ~= nil and spares > 0 and db.dust >= cost)
+            if gear and amount > 1 and spares == 0 then
+                hint = "All copies are worn. Unequip one in the Armory to free a spare."
+            elseif cost and spares == 0 then
                 hint = "You need another copy of " .. card.name ..
                     (cost > db.dust and (" and " .. (cost - db.dust) .. " more Dust.") or ".")
             elseif cost and cost > db.dust then

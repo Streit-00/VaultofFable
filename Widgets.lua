@@ -8,10 +8,11 @@ W.cream = { 1, .95, .82 }
 W.muted = { .69, .77, .85 }
 W.mint = { .48, .94, .84 }
 W.orchid = { .87, .68, 1 }
-local tiers = { "Common", "Uncommon", "Rare", "Epic", "Legendary" }
+W.rose = {1, .41, .5}
+local tiers = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic" }
 local ink = {
     { .86, .89, .95 }, { .49, .96, .64 }, { .4, .78, 1 },
-    { .86, .61, 1 }, { 1, .70, .29 },
+    { .86, .61, 1 }, { 1, .70, .29 }, W.rose,
 }
 
 function W.Place(item, parent, x, y, w, h)
@@ -114,7 +115,7 @@ local function pullEffects(b, face, back, w, h)
         if age < 0 then return end
         back:Hide()
         face:SetAlpha(math.min(1, age * 10))
-        local t = age / (rarity == 5 and 1.15 or .72)
+        local t = age / (rarity == 6 and 1.6 or rarity == 5 and 1.15 or .72)
         if t >= 1 then stop(self) return end
         gleam:SetAlpha(math.max(0, 1 - age * 3.6))
         if rarity < 3 then return end
@@ -191,7 +192,8 @@ function W.Card(parent, x, y, w, callback, pull)
         name:SetFont(STANDARD_TEXT_FONT, f*scale, "")
         name:SetText(card.name)
         name:SetTextColor(unpack(missing and W.muted or W.cream))
-        tier:SetText(tiers[card.rarity])
+        local role = card.job or card.slot
+        tier:SetText(tiers[card.rarity] .. (role and not badge and ("  •  " .. role) or ""))
         tier:SetTextColor(unpack(ink[card.rarity]))
         count:SetTextColor(unpack(wanted and W.gold or isNew and W.mint or W.cream))
         count:SetText(badge or wanted and "WISH" or (missing or preview) and "Missing" or isNew and "NEW" or ("x" .. amount))

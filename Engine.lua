@@ -3,51 +3,77 @@ local Engine = {}
 ns.Engine = Engine
 Engine.BONUS_EVERY = 10
 Engine.PITY = 20
-Engine.PRICE = { dungeon = 100, raid = 200, gear = 100 }
-Engine.REWARD = { dungeon = 100, raid = 200 }
-Engine.FORGE_COST = 200
-Engine.DUST = { 5, 10, 15, 25, 40 }
+Engine.PRICE = { dungeon = 100, raid = 500, gear = 250, weapon = 500 }
+Engine.REWARD = { dungeon = 10, raid = 250 }
+Engine.DUST = { 0.5, 0.5, 0.5, 0.5, 0.5, 0.5 }
+Engine.MYTHIC_CHANCE = 0.5
 Engine.MAX_LEVEL = 10
-local upgradeRate = { 5, 10, 20, 40, 100 }
+local upgradeRate = { 5, 10, 20, 40, 100, 200 }
+local mythicRoll = 100 / Engine.MYTHIC_CHANCE
 
--- Each row gives percentages from Common through Legendary. The last
--- slot has its own distribution so even the minimum result is guaranteed.
+-- Integer weights from Common through Legendary. Raid and weapon packs
+-- share a separate distribution in the last slot.
 local rules = {
     dungeon = {
-        size = 3,
-        regular = { 54, 28, 13,  4, 1 },
-        final   = {  0, 65, 25,  8, 2 },
+        size = 3, total = 1000,
+        regular = { 840, 130, 25, 4, 1 },
     },
     raid = {
-        size = 5,
+        size = 5, total = 100,
         regular = { 34, 32, 21, 10, 3 },
         final   = {  0,  0, 66, 27, 7 },
     },
+    gear = {
+        size = 4, total = 100,
+        regular = { 54, 28, 13, 4, 1 },
+    },
 }
-rules.gear = rules.dungeon
+rules.weapon = { size = 3, total = rules.raid.total, regular = rules.raid.regular, final = rules.raid.final }
 
 -- Let the in-game guide read the same base odds as the draw code.
 function Engine.Odds(kind, final)
     local rule = rules[kind]
-    return unpack(final and rule.final or rule.regular)
+    local weights = final and rule.final or rule.regular
+    local odds = {}
+    for i, weight in ipairs(weights) do odds[i] = weight * 100 / rule.total end
+    return unpack(odds)
 end
 
 local byID = {}
 local function catalog(cards, opened, dry, target)
     local set = {
         cards = cards, byID = {}, pools = { {}, {}, {}, {}, {} },
+        base = {}, baseByID = {}, mythics = {},
         opened = opened, dry = dry, target = target,
     }
     for _, card in ipairs(cards) do
-        local pool = set.pools[card.rarity]
-        pool[#pool + 1] = card
         set.byID[card.id] = card
         byID[card.id] = card
+        -- Separate the two catalogs up front so no completion reward,
+        -- wish, target or ordinary rarity roll can select a Mythic.
+        if card.raidOnly or card.rarity == 6 then
+            set.mythics[#set.mythics + 1] = card
+        else
+            local pool = set.pools[card.rarity]
+            pool[#pool + 1] = card
+            set.base[#set.base + 1] = card
+            set.baseByID[card.id] = card
+        end
     end
     return set
 end
 local characters = catalog(ns.Cards, "opened", "dry", "target")
 local gear = catalog(ns.Gear or {}, "gearOpened", "gearDry", "gearTarget")
+local slots = ns.Slots or {}
+local slotIndex, slotPools = {}, {}
+for index, name in ipairs(slots) do
+    slotIndex[name] = index
+    slotPools[index] = { {}, {}, {}, {}, {} }
+end
+for _, item in ipairs(gear.base) do
+    local pool = slotPools[slotIndex[item.slot]][item.rarity]
+    pool[#pool + 1] = item
+end
 
 function Engine.Card(id)
     return byID[id]
@@ -55,7 +81,7 @@ end
 
 function Engine.Wish(db, id)
     if id ~= nil then
-        if not characters.byID[id] then return nil, "Choose a character to wish for." end
+        if not characters.baseByID[id] then return nil, "Choose a non-Mythic character to wish for." end
         if db.cards[id] then return nil, "You already own that card." end
         db.target = nil
     end
@@ -64,7 +90,7 @@ function Engine.Wish(db, id)
 end
 
 function Engine.GetWish(db)
-    if db.wish and not db.cards[db.wish] then return characters.byID[db.wish] end
+    if db.wish and not db.cards[db.wish] then return characters.baseByID[db.wish] end
     return nil
 end
 
@@ -77,6 +103,7 @@ function Engine.Target(db, id, gearOnly)
         return true
     end
     if not byID[id] or not db.cards[id] then return nil, "Collect this card first." end
+    if not characters.baseByID[id] and not gear.baseByID[id] then return nil, "Mythics cannot be targeted." end
     if not Engine.UpgradeCost(db, id) then return nil, "Card is already at maximum level." end
     if gear.byID[id] then
         db.gearTarget = id
@@ -87,27 +114,149 @@ function Engine.Target(db, id, gearOnly)
 end
 
 function Engine.Wearer(db, gearID)
-    for id, equipped in pairs(db.equipped) do
-        if equipped == gearID then return id end
+    local item = gear.byID[gearID]
+    if not item then return nil end
+    for _, hero in ipairs(ns.Cards) do
+        local equipped = db.equipped[hero.id]
+        if equipped and equipped[item.slot] == gearID then return hero.id end
     end
     return nil
 end
 
-function Engine.Equip(db, characterID, gearID)
+function Engine.Used(db, gearID)
+    local item = gear.byID[gearID]
+    if not item then return 0 end
+    local used = 0
+    for _, equipped in pairs(db.equipped) do
+        if equipped[item.slot] == gearID then used = used + 1 end
+    end
+    return used
+end
+
+function Engine.Spares(db, id)
+    return math.max(0, (db.cards[id] or 0) - math.max(1, Engine.Used(db, id)))
+end
+
+function Engine.GearCount(db, characterID)
+    local equipped = db.equipped[characterID]
+    if not equipped then return 0 end
+    local count = 0
+    for _ in pairs(equipped) do count = count + 1 end
+    return count
+end
+
+local function matchesRole(hero, item)
+    return hero.job ~= nil and hero.job == item.job
+end
+
+-- Only the wearer gets role and signature bonuses. The design's own
+-- stats stay independent so they can be previewed on different heroes.
+function Engine.Bonuses(db, heroID)
+    local hero, equipped = characters.byID[heroID], db.equipped[heroID]
+    if not hero or not equipped then return 0, 0, 0, 0 end
+    local matched, signature = 0, 0
+    for _, itemID in pairs(equipped) do
+        local item = gear.byID[itemID]
+        if matchesRole(hero, item) then matched = matched + 1 end
+        if item.owner == heroID then signature = signature + 1 end
+    end
+    local full = signature == 4 and 4 or 0
+    local extra = matched + signature
+    if hero.job == "Tank" then return full, full + extra, matched, signature end
+    return full + extra, full, matched, signature
+end
+
+function Engine.Equip(db, characterID, gearID, slotToUnequip)
     if not characters.byID[characterID] or not db.cards[characterID] then
         return nil, "Collect this character first."
     end
-    if gearID ~= nil then
-        if not gear.byID[gearID] or not db.cards[gearID] then
-            return nil, "Collect this gear first."
+    local equipped = db.equipped[characterID] or {}
+    if gearID == nil then
+        if slotToUnequip == nil then
+            db.equipped[characterID] = nil
+        else
+            if not slotIndex[slotToUnequip] then return nil, "Unknown equipment slot." end
+            equipped[slotToUnequip] = nil
+            if not next(equipped) then db.equipped[characterID] = nil end
         end
-        local wearer = Engine.Wearer(db, gearID)
-        if wearer and wearer ~= characterID then
-            return nil, "Already equipped by " .. (characters.byID[wearer].name or wearer) .. "."
+        return true
+    end
+    local item = gear.byID[gearID]
+    if not item or not db.cards[gearID] then return nil, "Collect this gear first." end
+    if equipped[item.slot] == gearID then return true end
+    if Engine.Used(db, gearID) >= db.cards[gearID] then return nil, "All copies are equipped." end
+    equipped[item.slot] = gearID
+    db.equipped[characterID] = equipped
+    return true
+end
+
+-- A matching role adds a point and breaks ties before catalog order.
+local function bestAvailable(hero, choices)
+    local best, bestScore, bestMatch = nil, -1, false
+    for _, choice in ipairs(choices) do
+        if choice.left > 0 then
+            local match = matchesRole(hero, choice.item)
+            local score = choice.score + (match and 1 or 0)
+            if score > bestScore or (score == bestScore and match and not bestMatch) then
+                best, bestScore, bestMatch = choice, score, match
+            end
         end
     end
-    db.equipped[characterID] = gearID
-    return true
+    return best
+end
+
+function Engine.EquipTeam(db, team)
+    -- Reserve a free signature copy for its owner before any other team
+    -- member can claim it. Never displace a manually equipped item.
+    local members, added = {}, 0
+    for _, id in ipairs(team) do
+        if db.cards[id] then members[id] = characters.byID[id] end
+    end
+    for _, item in ipairs(gear.cards) do
+        local id = item.owner
+        if members[id] and not (db.equipped[id] and db.equipped[id][item.slot]) then
+            if Engine.Equip(db, id, item.id) then added = added + 1 end
+        end
+    end
+
+    -- Calculate available copies and their stats once for the whole team.
+    local choices = {}
+    for _, slot in ipairs(slots) do choices[slot] = {} end
+    for _, item in ipairs(gear.cards) do
+        local left = (db.cards[item.id] or 0) - Engine.Used(db, item.id)
+        if left > 0 then
+            local power, guard = Engine.Attributes(db, item)
+            local pool = choices[item.slot]
+            pool[#pool + 1] = { item = item, score = power + guard, left = left }
+        end
+    end
+    for _, id in ipairs(team) do
+        local hero = members[id]
+        if hero then
+            local equipped = db.equipped[id] or {}
+            for _, slot in ipairs(slots) do
+                if not equipped[slot] then
+                    local best = bestAvailable(hero, choices[slot])
+                    if best then
+                        equipped[slot] = best.item.id
+                        best.left = best.left - 1
+                        added = added + 1
+                    end
+                end
+            end
+            if next(equipped) then db.equipped[id] = equipped end
+        end
+    end
+    return added
+end
+
+function Engine.UnequipTeam(db, team)
+    local removed = 0
+    for _, id in ipairs(team) do
+        removed = removed + Engine.GearCount(db, id)
+        db.equipped[id] = nil
+    end
+    return removed
 end
 
 local function quantity(value)
@@ -129,7 +278,8 @@ function Engine.Init(db)
     db.gearOpened = quantity(db.gearOpened)
     db.gearDry = math.min(quantity(db.gearDry), Engine.PITY - 1)
     db.coins = quantity(db.coins)
-    db.dust = quantity(db.dust)
+    -- Store Dust in readable units and validate in half-unit increments.
+    db.dust = quantity(type(db.dust) == "number" and db.dust * 2) / 2
     local levels = type(db.levels) == "table" and db.levels or {}
     db.levels = {}
     -- Preserve old IDs so a temporary catalog change never erases a stack.
@@ -142,15 +292,23 @@ function Engine.Init(db)
             db.cards[id] = nil
         end
     end
-    if not characters.byID[db.target] or not Engine.UpgradeCost(db, db.target) then db.target = nil end
-    if not gear.byID[db.gearTarget] or not Engine.UpgradeCost(db, db.gearTarget) then db.gearTarget = nil end
+    if not characters.baseByID[db.target] or not Engine.UpgradeCost(db, db.target) then db.target = nil end
+    if not gear.baseByID[db.gearTarget] or not Engine.UpgradeCost(db, db.gearTarget) then db.gearTarget = nil end
     if db.target or not Engine.GetWish(db) then db.wish = nil end
-    -- Restore in catalog order so a corrupt double assignment consistently
-    -- keeps the first character. Unowned or invalid pairings are ignored.
+    -- Version 1.2 stored a single ID per wearer. Restore both formats
+    -- in catalog order and discard assignments above the owned count.
     local equipped = type(db.equipped) == "table" and db.equipped or {}
     db.equipped = {}
     for _, card in ipairs(ns.Cards) do
-        if equipped[card.id] then Engine.Equip(db, card.id, equipped[card.id]) end
+        local saved = equipped[card.id]
+        if type(saved) == "string" then
+            Engine.Equip(db, card.id, saved)
+        elseif type(saved) == "table" then
+            for _, slot in ipairs(slots) do
+                local item = gear.byID[saved[slot]]
+                if item and item.slot == slot then Engine.Equip(db, card.id, item.id) end
+            end
+        end
     end
     return db
 end
@@ -165,6 +323,15 @@ function Engine.Stats(db, gearOnly)
         end
     end
     return unique, total
+end
+
+function Engine.BaseStats(db, gearOnly)
+    local cards = gearOnly and gear.base or characters.base
+    local unique = 0
+    for _, card in ipairs(cards) do
+        if db.cards[card.id] then unique = unique + 1 end
+    end
+    return unique, #cards
 end
 
 function Engine.Grant(db, kind, count)
@@ -184,28 +351,21 @@ function Engine.Earn(db, kind)
     return amount
 end
 
-local function purchase(db, kind, currency, cost)
+function Engine.Buy(db, kind)
+    local cost = Engine.PRICE[kind]
     if not cost then return nil, "Unknown pack type." end
-    if db[currency] < cost then return nil, "Not enough " .. currency .. "." end
+    if db.coins < cost then return nil, "Not enough coins." end
     local total, err = Engine.Grant(db, kind)
     if not total then return nil, err end
-    db[currency] = db[currency] - cost
+    db.coins = db.coins - cost
     return total
 end
 
-function Engine.Buy(db, kind)
-    return purchase(db, kind, "coins", Engine.PRICE[kind])
-end
-
-function Engine.Forge(db)
-    return purchase(db, "raid", "dust", Engine.FORGE_COST)
-end
-
 function Engine.Extras(db, keepSpare)
-    local keep = keepSpare and 2 or 1
+    local keep = keepSpare and 1 or 0
     local copies, dust = 0, 0
     for _, card in pairs(byID) do
-        local count = db.cards[card.id] or 0
+        local count = Engine.Spares(db, card.id)
         if count > keep then
             copies = copies + count - keep
             dust = dust + (count - keep) * Engine.DUST[card.rarity]
@@ -220,7 +380,7 @@ function Engine.Salvage(db, id, count)
     if count == 0 or quantity(count) ~= count then
         return nil, "Copy count must be a positive whole number."
     end
-    if count >= (db.cards[id] or 0) then return nil, "Keep at least one copy." end
+    if count > Engine.Spares(db, id) then return nil, "Keep the last copy and all equipped copies." end
     local dust = count * Engine.DUST[card.rarity]
     db.cards[id] = db.cards[id] - count
     db.dust = db.dust + dust
@@ -228,10 +388,10 @@ function Engine.Salvage(db, id, count)
 end
 
 function Engine.SalvageAll(db, keepSpare)
-    local keep = keepSpare and 2 or 1
+    local keep = keepSpare and 1 or 0
     local gained = 0
     for _, card in pairs(byID) do
-        local count = db.cards[card.id] or 0
+        local count = Engine.Spares(db, card.id)
         if count > keep then gained = gained + Engine.Salvage(db, card.id, count - keep) end
     end
     if gained == 0 then return nil, "No extra copies to salvage." end
@@ -252,10 +412,14 @@ function Engine.Attributes(db, card)
         return card.power + math.floor(level / 2), card.guard + math.floor((level - 1) / 2), level
     end
     local power, guard = card.power + level - 1, card.guard + level - 1
-    local item = gear.byID[db.equipped[card.id]]
-    if item then
-        local extraPower, extraGuard = Engine.Attributes(db, item)
-        power, guard = power + extraPower, guard + extraGuard
+    local equipped = db.equipped[card.id]
+    if equipped then
+        for _, gearID in pairs(equipped) do
+            local extraPower, extraGuard = Engine.Attributes(db, gear.byID[gearID])
+            power, guard = power + extraPower, guard + extraGuard
+        end
+        local bonusPower, bonusGuard = Engine.Bonuses(db, card.id)
+        power, guard = power + bonusPower, guard + bonusGuard
     end
     return power, guard, level
 end
@@ -271,7 +435,7 @@ function Engine.Upgrade(db, id)
     if not db.cards[id] then return nil, "Collect this card first." end
     local cost = Engine.UpgradeCost(db, id)
     if not cost then return nil, "Card is already at maximum level." end
-    if db.cards[id] < 2 then return nil, "You need a matching spare copy." end
+    if Engine.Spares(db, id) < 1 then return nil, "You need a matching spare copy." end
     if db.dust < cost then return nil, "Not enough dust." end
     db.cards[id] = db.cards[id] - 1
     db.dust = db.dust - cost
@@ -283,8 +447,9 @@ function Engine.Upgrade(db, id)
     return db.levels[id]
 end
 
-local function draw(odds, random, pools)
-    local roll = random(100)
+local function draw(odds, total, random, pools)
+    if not pools then return nil end
+    local roll = random(total)
     for rarity, chance in ipairs(odds) do
         if roll <= chance then
             local pool = pools[rarity]
@@ -308,7 +473,7 @@ local function drawMissing(db, pool, random, excluded, fallback)
     if #choices > 0 then return choices[random(#choices)] end
 end
 
-function Engine.Open(db, kind, random)
+function Engine.Open(db, kind, random, forceMythic)
     local rule = rules[kind]
     if not rule then return nil, "Unknown pack type." end
     if db.packs[kind] < 1 then return nil, "No " .. kind .. " packs left." end
@@ -316,36 +481,62 @@ function Engine.Open(db, kind, random)
     -- Draw the full pack before touching saved data. A missing rarity pool
     -- should leave the pack available until the catalog has been repaired.
     random = random or math.random
-    local set = kind == "gear" and gear or characters
+    local weapon = kind == "weapon"
+    local set = (kind == "gear" or weapon) and gear or characters
     local opened, dry = db[set.opened] + 1, db[set.dry] + 1
-    local results, legendary = {}, false
+    local results, allCommon = {}, true
     for slot = 1, rule.size do
         local odds = slot == rule.size and rule.final or rule.regular
-        local card = draw(odds, random, set.pools)
+        local pools = set.pools
+        if kind == "gear" then pools = slotPools[slot] end
+        if weapon then pools = slotPools[slotIndex.Weapon] end
+        local card = draw(odds, rule.total, random, pools)
         if not card then return nil, "Missing cards in the catalog." end
         results[slot] = { card = card }
-        if card.rarity == 5 then legendary = true end
+        if card.rarity > 1 then allCommon = false end
+    end
+
+    -- One independent roll per eligible pack. The trial preview can force
+    -- this replacement. A displaced Legendary cannot satisfy the guarantee.
+    local preview = forceMythic == true and db == ns.trial
+    if (kind == "raid" or weapon) and (preview or random(mythicRoll) == mythicRoll) then
+        if #set.mythics == 0 then return nil, "Missing Mythic cards in the catalog." end
+        local card = set.mythics[random(#set.mythics)]
+        if not card then return nil, "Missing Mythic card in the catalog." end
+        results[1] = { card = card, mythic = true }
+    end
+    local legendary = false
+    for _, result in ipairs(results) do
+        if result.card.rarity == 5 then legendary = true break end
     end
 
     -- Resolve the final standard slot before choosing the extra card.
     -- An earlier natural Legendary preserves the original final draw.
-    if not legendary and dry >= Engine.PITY then
+    if not weapon and not legendary and dry >= Engine.PITY then
         local card = drawMissing(db, set.pools[5], random)
         if not card then return nil, "Missing Legendary cards in the catalog." end
-        results[rule.size] = { card = card, pity = true }
+        local index = set == gear and slotIndex[card.slot] or rule.size
+        results[index] = { card = card, pity = true }
         legendary = true
+    elseif kind == "gear" and allCommon then
+        -- Upgrade a uniformly selected slot only when the four original
+        -- rolls missed the guarantee. Preserve the one-of-each layout.
+        local index = random(rule.size)
+        local pool = slotPools[index][2]
+        if #pool == 0 then return nil, "Missing Uncommon gear in the catalog." end
+        results[index] = { card = pool[random(#pool)] }
     end
-    if opened % Engine.BONUS_EVERY == 0 then
+    if not weapon and opened % Engine.BONUS_EVERY == 0 then
         -- A requested spare always arrives, even if a normal slot in the
         -- same pack already yielded this card. Wishes only grant new IDs.
-        local card = set.byID[db[set.target]]
+        local card = set.baseByID[db[set.target]]
         local targeted = card ~= nil
         if not targeted then
             local excluded = {}
             for _, result in ipairs(results) do excluded[result.card.id] = true end
             card = set == characters and Engine.GetWish(db)
             if not card or excluded[card.id] then
-                card = drawMissing(db, set.cards, random, excluded, set.pools[5])
+                card = drawMissing(db, set.base, random, excluded, set.pools[5])
             end
         end
         if not card then return nil, "Missing bonus cards in the catalog." end
@@ -354,8 +545,10 @@ function Engine.Open(db, kind, random)
     end
 
     db.packs[kind] = db.packs[kind] - 1
-    db[set.opened] = opened
-    db[set.dry] = legendary and 0 or dry
+    if not weapon then
+        db[set.opened] = opened
+        db[set.dry] = legendary and 0 or dry
+    end
     for _, result in ipairs(results) do
         local id = result.card.id
         local before = db.cards[id] or 0

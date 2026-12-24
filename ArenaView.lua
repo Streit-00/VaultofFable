@@ -1,6 +1,19 @@
-local _, ns = ...
+local addonName, ns = ...
 local W, A, E = ns.Widgets, ns.Arena, ns.Engine
 local coral = {1, .57, .48}
+local roles = A.Jobs
+local colors = {
+    Tank = {.49,.8,1}, Healer = W.mint, Caster = W.orchid,
+    Melee = {1,.72,.44}, Hunter = {.76,.94,.46},
+}
+A.RoleHints = {
+    All = "Click a hero to add or remove them.",
+    Tank = "Hits for half Power. Blocks that plus twice Guard.",
+    Healer = "Restores Power plus half Guard after surviving a hit.",
+    Caster = "Deals 75% of Power, or 150% every third round.",
+    Melee = "Deals full Power and blocks 20% of Guard.",
+    Hunter = "Deals 20% more damage below 30% boss health.",
+}
 
 local function health(parent, x, width, color)
     local text = W.Text(parent, "", x, 146, width, 25, 16, W.cream, "LEFT")
@@ -8,321 +21,444 @@ local function health(parent, x, width, color)
     local bar = W.Fill(parent, x, 177, width, 9, color[1], color[2], color[3], 1, "ARTWORK")
     return function(name, current, maximum)
         text:SetText(name .. "     " .. current .. " / " .. maximum)
-        bar:SetWidth(math.max(1, width * current / maximum))
+        bar:SetWidth(math.max(1, width * current / math.max(1,maximum)))
         bar:SetShown(current > 0)
     end
 end
 
--- Existing assignments take precedence, including equipment on the other team.
-local function equipTeam(db, team)
-    local free = {}
-    for _, item in ipairs(ns.Gear) do
-        if db.cards[item.id] and not E.Wearer(db, item.id) then
-            local power, guard = E.Attributes(db, item)
-            free[#free+1] = {id = item.id, score = power + guard}
-        end
+-- The deck editor never creates new frames when switching pages.
+local function teamEditor(p, toggle, close)
+    local panel = W.Frame(p, 0, 0, 960, 666)
+    local batch, filter = 1, "All"
+    W.Fill(panel, 12, 79, 936, 529, .025,.04,.08,.54)
+    local title = W.Text(panel, "", 34, 90, 179, 36, 16, W.gold, "LEFT")
+    local filters, roster = {}, {}
+    for i = 0, #roles do
+        local job = roles[i] or "All"
+        filters[job] = W.Button(panel, job, 213+i*70, 90, 66, 36, function()
+            batch, filter = 1, job
+            toggle()
+        end,14)
     end
-    table.sort(free, function(a,b)
-        if a.score == b.score then return a.id < b.id end
-        return a.score > b.score
-    end)
-    local used = 0
-    for _, id in ipairs(team) do
-        local nextItem = free[used+1]
-        if not nextItem then break end
-        if not db.equipped[id] and E.Equip(db, id, nextItem.id) then used = used+1 end
-    end
-    return used
-end
-
-function ns.BuildArena(p, navigate, armory)
-    local mode, stage, squad, fight, selected, editing, batch, note, entered
-    function p:Reset()
-        mode, stage, squad = "dungeon", nil, 1
-        fight, selected, editing, batch, note, entered = nil, nil, false, 1, nil, {}
-    end
-    p:Reset()
-    local function team(db)
-        return mode == "raid" and db.raidTeam or db.team
-    end
-    local function cleared(db)
-        return mode == "raid" and db.raidCleared or db.cleared
-    end
-    local function refresh(message)
-        note = message
-        ns.Book.Refresh()
-    end
-    local function switch(to)
-        mode, stage, squad = to, nil, 1
-        refresh()
-    end
-    local function auto()
-        A.Auto(ns.Current(), mode)
-        squad = 1
-        refresh("Picked your strongest available heroes.")
-    end
-    local function start()
-        local result, err = A.Start(ns.Current(), stage, mode)
-        if not result then refresh(err) return end
-        fight, selected = result, 1
-        W.Sound("IG_ABILITY_PAGE_TURN")
-        refresh()
-    end
-    local function leave(delta)
-        fight, selected, squad = nil, nil, 1
-        stage = stage + delta
-        refresh()
-    end
-    local function play(action)
-        local ok, err = A.Play(fight, selected, action)
-        if not ok then refresh(err) return end
-        selected = (A.Squad(fight)-1)*5 + 1
-        if selected == fight.rest then selected = selected+1 end
-        if fight.status == "won" then W.PullSound(4) end
-        refresh()
-    end
-
-    local scene = W.Frame(p, 0, 0, 960, 666)
-    W.Image(scene, "Arena", 12, 79, 936, 529, "BACKGROUND", -5)
-    W.Fill(scene, 12, 79, 936, 57, .018, .035, .075, .83)
-    W.Fill(scene, 12, 136, 936, 1, .77, .59, .29, .6)
-    W.Fill(scene, 12, 137, 936, 62, .02, .04, .08, .62)
-    W.Fill(scene, 12, 445, 936, 163, .012, .033, .071, .94)
-    W.Fill(scene, 12, 444, 936, 1, .84, .68, .39, .75)
-    local heading = W.Text(scene, "", 268, 86, 424, 42, 21, W.gold)
-    local teamHP = health(scene, 39, 351, W.mint)
-    local enemyHP = health(scene, 685, 237, coral)
-    local incoming = W.Text(scene, "", 416, 146, 247, 41, 18, coral)
-    local enemy = W.Card(scene, 751, 217, 168)
-    local hand = {}
-    for i = 1, 5 do
-        local x = 33 + (i-1)*134
-        local empty = W.Image(scene, "Back", x+11, 243, 103, 148, "BORDER")
-        empty:SetAlpha(.61)
-        local glow = W.Fill(scene, x-3, 232, 130, 195, .41, .98, .87, .92, "BORDER")
-        local base = W.Fill(scene, x-1, 234, 126, 191, .015, .034, .065, .91, "BORDER", 1)
-        local face = W.Card(scene, x, 235, 124, function(self)
-            if not fight then
-                armory(self.card.id)
-            elseif fight.status == "active" and self.slot ~= fight.rest then
-                selected = self.slot
-                refresh()
-            end
-        end)
-        local caption = W.Text(scene, "", x-1, 390, 126, 32, 13, W.cream)
-        hand[i] = {face = face, empty = empty, base = base, glow = glow, caption = caption}
-    end
-    W.Text(scene, "VS", 695, 285, 53, 47, 21, W.gold)
-
-    -- Setup and team management
-    local lobby = W.Frame(scene, 0, 0, 960, 666)
-    local dungeon = W.Button(lobby, "Dungeon", 36, 90, 106, 35, function() switch("dungeon") end)
-    local raid = W.Button(lobby, "Raid", 149, 90, 91, 35, function() switch("raid") end)
-    local prev = W.Button(lobby, "<", 733, 90, 39, 35, function() stage = stage-1 refresh() end, 17)
-    local number = W.Text(lobby, "", 775, 90, 104, 35, 16, W.cream)
-    local nextStage = W.Button(lobby, ">", 882, 90, 39, 35, function() stage = stage+1 refresh() end, 17)
-    local count = W.Text(lobby, "", 38, 456, 282, 34, 18, W.mint, "LEFT")
-    local reward = W.Text(lobby, "", 574, 456, 348, 34, 17, W.gold, "RIGHT")
-    local squads = W.Frame(lobby, 365, 456, 230, 34)
-    W.Button(squads, "<", 0, 0, 34, 33, function() squad = (squad+2)%4+1 refresh() end)
-    local squadNumber = W.Text(squads, "", 36, 0, 158, 33, 15, W.cream)
-    W.Button(squads, ">", 196, 0, 34, 33, function() squad = squad%4+1 refresh() end)
-    local help = W.Text(lobby, "", 36, 494, 888, 36, 15, W.muted, "LEFT")
-    local edit = W.Button(lobby, "Edit team", 37, 545, 143, 40, function()
-        editing, batch = true, 1
-        refresh()
-    end)
-    local pick = W.Button(lobby, "Auto-pick", 191, 545, 142, 40, auto)
-    local equip = W.Button(lobby, "Equip team", 344, 545, 147, 40, function()
-        local db = ns.Current()
-        local n = equipTeam(db, team(db))
-        refresh(n == 0 and "No free equipment or empty slots. Open a gear pack or change equipment in the Armory."
-            or ("Equipped " .. n .. (n == 1 and " hero." or " heroes.") .. " Click a hero to change gear."))
-    end)
-    local gearCount = W.Text(lobby, "", 499, 545, 195, 40, 15, W.cream)
-    local launch = W.Button(lobby, "Start battle", 702, 545, 220, 40, start, 17)
-    launch.label:SetTextColor(unpack(W.mint))
-    local sample = W.Button(lobby, "Try sample team", 702, 545, 220, 40, ns.Spar, 16)
-
-    local editor = W.Frame(p, 0, 0, 960, 666)
-    W.Fill(editor, 12, 79, 936, 529, .025,.04,.08,.54)
-    local title = W.Text(editor, "", 37, 90, 392, 36, 21, W.gold, "LEFT")
-    local left = W.Button(editor, "<", 439, 90, 39, 36, function() batch=batch-1 refresh() end)
-    local page = W.Text(editor, "", 481, 90, 102, 36, 15, W.cream)
-    local right = W.Button(editor, ">", 586, 90, 39, 36, function() batch=batch+1 refresh() end)
-    W.Button(editor, "Auto-pick", 652, 90, 129, 36, auto)
-    W.Button(editor, "Done", 792, 90, 130, 36, function() editing=false squad=1 refresh() end)
-    local hint = W.Text(editor, "", 39, 130, 880, 28, 15, W.muted, "LEFT")
-    local roster = {}
-    for i = 1, 10 do
-        local x, y = 53+((i-1)%5)*177, 166+math.floor((i-1)/5)*217
-        local line = W.Fill(editor,x,y+209,145,2,.48,.94,.84,1)
-        local face = W.Card(editor, x, y, 145, function(self)
-            local _, err = A.Toggle(ns.Current(), self.card.id, mode)
-            refresh(err)
-        end)
-        local caption = W.Text(editor, "", x-9,y+180,163,27,14,W.mint)
+    local left = W.Button(panel,"<",642,90,35,36,function() batch=batch-1 toggle() end)
+    local page = W.Text(panel,"",677,90,72,36,15,W.cream)
+    local right = W.Button(panel,">",749,90,35,36,function() batch=batch+1 toggle() end)
+    W.Button(panel,"Done",800,90,122,36,close)
+    local hint = W.Text(panel,"",38,130,886,28,14,W.muted,"LEFT")
+    for i = 1,10 do
+        local x,y = 53+((i-1)%5)*177, 166+math.floor((i-1)/5)*217
+        local line = W.Fill(panel,x,y+209,145,2,.48,.94,.84,1)
+        local face = W.Card(panel, x,y,145,function(self) toggle(self.card.id) end)
+        local caption = W.Text(panel,"",x-14,y+180,173,27,13,W.mint)
         roster[i] = {face=face, line=line, caption=caption}
     end
-    local function showEditor(db)
+    function panel:Begin()
+        batch, filter = 1, "All"
+    end
+    function panel:Refresh(db, mode, list, note)
         local owned, slot = {}, {}
         for _, hero in ipairs(ns.Cards) do
-            if db.cards[hero.id] then owned[#owned+1] = hero end
+            if db.cards[hero.id] and (filter=="All" or filter==hero.job) then
+                owned[#owned+1] = hero
+            end
         end
-        for i, id in ipairs(team(db)) do slot[id]=i end
+        for i,id in ipairs(list) do slot[id]=i end
         local pages = math.max(1, math.ceil(#owned/#roster))
         batch = math.min(batch, pages)
-        title:SetText((mode=="raid" and "Raid" or "Dungeon").." team    "..#team(db).." / "..A.Size(mode))
+        title:SetText((mode=="raid" and "Raid" or "Dungeon").." team   "..#list.." / "..A.Size(mode))
         page:SetText(batch.." / "..pages)
         left:Available(batch>1)
         right:Available(batch<pages)
-        hint:SetText(note or "Click a hero to add or remove them. When your team is full, remove a hero first.")
+        for job, b in pairs(filters) do
+            b.label:SetTextColor(unpack(job==filter and W.mint or W.cream))
+        end
+        local need, have = A.Required(mode), A.Counts(db,mode)
+        local counts = {}
+        for _,job in ipairs(roles) do
+            counts[#counts+1] = job.." "..have[job].."/"..need[job]
+        end
+        hint:SetText(table.concat(counts, "  •  ").."     "..(note or (#owned==0 and
+            "No heroes collected for this role." or A.RoleHints[filter])))
         for i, r in ipairs(roster) do
             local hero = owned[(batch-1)*#roster+i]
             local index = hero and slot[hero.id]
-            r.line:SetShown(index ~= nil)
-            r.caption:SetShown(hero ~= nil)
+            r.line:SetShown(index~=nil)
+            r.caption:SetShown(hero~=nil)
             if hero then
                 local power, guard, level = E.Attributes(db,hero)
                 r.face:Display(hero, 1, false,false,false,false,"Lv "..level)
-                local text = index and ("Slot "..index.."    •    ") or ""
-                r.caption:SetText(text..power.." P   "..guard.." G")
+                r.caption:SetText((index and ("#"..index.."  ") or "")..hero.job.." • "..power.." P  "..guard.." G")
                 r.caption:SetTextColor(unpack(index and W.mint or W.muted))
             else
                 r.face:Hide()
             end
         end
     end
+    return panel
+end
 
-    -- The battle snapshot stays in memory while the player visits other tabs.
-    local battle = W.Frame(scene, 0, 0, 960, 666)
-    local turn = W.Text(battle, "", 38, 88, 229, 39, 17, W.mint, "LEFT")
-    local charge = W.Text(battle, "", 692, 88, 228, 39, 17, W.orchid, "RIGHT")
-    local feedback = W.Text(battle, "", 39, 451, 882, 36, 16, W.cream, "LEFT")
-    local controls = W.Frame(battle, 0, 0, 960, 666)
-    local active = W.Text(controls, "", 39, 486, 880, 35, 16, W.mint, "LEFT")
-    local attacks = {}
-    for i, action in ipairs({"strike", "guard", "burst"}) do
-        local x = 39+(i-1)*238
-        local label = ({"Strike", "Guard", "Burst"})[i]
-        local button = W.Button(controls, label, x, 528, 221, 39, function() play(action) end, 17)
-        button.label:SetTextColor(unpack(({W.gold, W.mint, W.orchid})[i]))
-        local value = W.Text(controls, "", x-4, 570, 229, 29, 14, W.cream)
-        attacks[action] = {button=button, value=value}
-    end
-    W.Button(controls, "Retreat", 772, 528, 148, 39, function() leave(0) end)
-    W.Text(controls, "No penalty", 772, 570, 148, 29, 14, W.muted)
-    local endPanel = W.Frame(battle, 0, 0, 960, 666)
-    local outcome = W.Text(endPanel, "", 35, 485, 890, 45, 22, W.gold)
-    W.Button(endPanel, "Back to team", 161, 545, 201, 39, function() leave(0) end)
-    W.Button(endPanel, "Rematch", 379, 545, 201, 39, start)
-    local advance = W.Button(endPanel, "Next stage", 597, 545, 201, 39, function() leave(1) end)
-    local function showBattle()
-        local ongoing = fight.status == "active"
-        controls:SetShown(ongoing)
-        endPanel:SetShown(not ongoing)
-        local id = mode == "raid" and ("    /    Squad "..A.Squad(fight)) or ""
-        turn:SetText("Turn "..fight.turn..id)
-        charge:SetText("Burst charge     "..fight.charge.." / 3")
-        local last = fight.last
-        local rule = mode == "raid" and "Your four squads take turns. Each squad shares the same health pool." or
-            "Your chosen hero rests on the next turn. Guard to reduce incoming damage."
-        feedback:SetText(last and ("Last turn     •     "..last.damage.." damage dealt     /     "..last.blocked.." blocked     /     "..last.taken.." taken") or rule)
-        if ongoing then
-            local hero = fight.team[selected].card
-            active:SetText(hero.name.." selected.  Choose another hero or play an action.")
-            for action, button in pairs(attacks) do
-                local hit, block = A.Preview(fight, selected, action)
-                button.button:Available(hit ~= nil)
-                button.value:SetText(hit and (hit.." damage"..(block > 0 and ("   /   "..block.." block") or "")..
-                    (action ~= "burst" and fight.charge<3 and "   /   +1 charge" or "")) or "Requires 3 charge")
-            end
+-- All twenty heroes fight together. A compact raid formation keeps every
+-- portrait, role and equipment count visible at the same time.
+local function formation(parent, size, armory)
+    local raid = size==20
+    local panel = W.Frame(parent,0,0,960,666)
+    local slots = {}
+    local function inspect(self) armory(self.card.id) end
+    for i=1,size do
+        local x = 33 + (raid and ((i-1)%10)*66.5 or (i-1)*134)
+        local y = raid and 210+math.floor((i-1)/10)*116 or 218
+        local w,h = raid and 61 or 124, raid and 109 or 211
+        local frame = W.Frame(panel,x,y,w,h)
+        local outline = W.Fill(frame,0,0,w,h,.28,.4,.52,1)
+        W.Fill(frame,1,1,w-2,h-2,.01,.025,.052,.94,"BORDER")
+        local empty = W.Image(frame,"Back",raid and 9 or 15,raid and 6 or 9,raid and 43 or 94,raid and 60 or 137)
+        empty:SetAlpha(.57)
+        local face, image
+        if raid then
+            face = W.Frame(frame,1,1,w-2,h-2,"Button")
+            image = W.Image(face,nil,1,1,w-4,w-4,"ARTWORK")
+            W.Hover(face)
+            face:SetScript("OnClick",inspect)
+            face:SetScript("OnEnter",function(self)
+                if self.card and GameTooltip then
+                    GameTooltip:SetOwner(self,"ANCHOR_RIGHT")
+                    GameTooltip:SetText(self.card.name)
+                    GameTooltip:AddLine(self.info,1,.95,.82)
+                    GameTooltip:Show()
+                end
+            end)
+            face:SetScript("OnLeave",function() if GameTooltip then GameTooltip:Hide() end end)
+            face:SetScript("OnHide",function(self)
+                if GameTooltip and GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+            end)
         else
-            local won = fight.status == "won"
-            local prize = fight.reward>0 and ("First clear    +"..fight.reward.." Coins") or "Stage already cleared"
-            outcome:SetText(won and ("Victory!     •     "..prize) or "Defeat    •    Try guarding the strongest hits.")
-            advance:Available(won and stage<A.STAGES)
+            face = W.Card(frame,0,0,w,inspect)
         end
+        local caption = W.Text(frame,"",0,raid and 61 or 154,w,raid and 21 or 27,raid and 13 or 16,W.cream)
+        local detail = W.Text(frame,"",0,raid and 82 or 180,w,24,raid and 12 or 13,W.muted)
+        slots[i] = { face=face, empty=empty, outline=outline, image=image, caption=caption, detail=detail }
     end
-
-    function p:Update(db, unique)
-        editor:SetShown(editing)
-        scene:SetShown(not editing)
-        if editing then showEditor(db) return end
-        if not entered[mode] and #team(db)==0 and unique>0 then
-            A.Auto(db,mode)
-            entered[mode] = true
-        end
-        local size, list, raidMode = A.Size(mode), team(db), mode=="raid"
-        stage = stage or math.min(A.STAGES,cleared(db)+1)
-        local boss = A.Stage(stage,mode)
-        local group = fight and A.Squad(fight) or squad
-        heading:SetText(ns.Chapters[stage])
-        enemy:Display(boss.enemy,1,false,false,false,false,"BOSS")
-        lobby:SetShown(not fight)
-        battle:SetShown(fight ~= nil)
-        local hp, worn = 14,0
-        if fight then
-            showBattle()
-        else
-            for _,id in ipairs(list) do
-                local _, guard = E.Attributes(db,E.Card(id))
-                hp = hp + guard
-                if db.equipped[id] then worn = worn+1 end
-            end
-            prev:Available(stage>1)
-            nextStage:Available(stage<A.STAGES and stage<=cleared(db))
-            number:SetText(stage.." / "..A.STAGES)
-            squads:SetShown(raidMode)
-            squadNumber:SetText("Squad "..squad.." / 4")
-            dungeon.label:SetTextColor(unpack(raidMode and W.muted or W.mint))
-            raid.label:SetTextColor(unpack(raidMode and W.mint or W.muted))
-            count:SetText((raidMode and "Raid" or "Dungeon").." team     "..#list.." / "..size)
-            reward:SetText(stage<=cleared(db) and "Cleared    /    Practice" or ("First clear    +"..boss.reward.." Coins"))
-            edit:Available(unique>0)
-            pick:Available(unique>0)
-            equip:Available(#list>0 and worn<#list)
-            gearCount:SetText(worn.." / "..#list.." equipped")
-            sample:SetShown(unique<size)
-            launch:SetShown(unique>=size)
-            launch:Available(#list==size)
-            local instruction = raidMode and "Four squads of five take turns. Click a hero to manage gear." or
-                "Click a hero to manage gear. Equip team fills empty slots with unused items."
-            if unique<size then
-                instruction = "Collect "..size.." different heroes or try a temporary sample team."
-            elseif #list<size then
-                instruction = "Fill the remaining slots with Edit team or Auto-pick."
-            end
-            help:SetText(note or instruction)
-        end
-        teamHP("Team health", fight and fight.hp or hp, fight and fight.maxHP or hp)
-        enemyHP("Boss health", fight and fight.enemyHP or boss.maxHP,boss.maxHP)
-        incoming:SetText(fight and (fight.status=="active" and ("Incoming   "..fight.incoming.." damage") or "Battle over")
-            or ("First hit   "..boss.hits[1].." damage"))
-        for i, slot in ipairs(hand) do
-            local index = (group-1)*5+i
-            local member = fight and fight.team[index]
-            local hero = member and member.card or E.Card(list[index])
-            local resting = fight and fight.rest == index and fight.status == "active"
-            local chosen = fight and selected==index and fight.status=="active"
-            slot.glow:SetShown(chosen or false)
+    function panel:Refresh(db,list,fight)
+        for i, slot in ipairs(slots) do
+            local member = fight and fight.team[i]
+            local hero = member and member.card or E.Card(list[i])
+            local color = hero and colors[hero.job] or W.muted
             slot.empty:SetShown(not hero)
-            slot.base:SetShown(hero~=nil)
-            slot.caption:SetShown(hero~=nil)
+            slot.face:SetShown(hero~=nil)
+            slot.outline:SetColorTexture(color[1],color[2],color[3],hero and .92 or .28)
+            slot.caption:SetTextColor(unpack(color))
             if hero then
                 local power, guard, level
                 if member then power, guard, level = member.power,member.guard,member.level
                 else power, guard, level = E.Attributes(db,hero) end
-                slot.face.slot = index
-                slot.face:Display(hero,1,false,false,false,false,"Lv "..level)
-                slot.face:SetAlpha(resting and .46 or 1)
-                slot.face:SetEnabled(not fight or (fight.status=="active" and not resting))
-                slot.caption:SetText(resting and "Resting" or (power.." Pwr    "..guard.." Grd"))
-                slot.caption:SetTextColor(unpack(chosen and W.mint or resting and W.muted or W.cream))
+                local worn = member and 4 or E.GearCount(db,hero.id)
+                if raid then
+                    slot.face.card = hero
+                    slot.face.info = hero.job.."    Lv "..level.."    "..power.." Power    "..guard.." Guard"
+                    slot.image:SetTexture("Interface\\AddOns\\" .. addonName .. "\\Art\\" .. hero.id)
+                else
+                    slot.face:Display(hero,1,false,false,false,false,"Lv "..level)
+                end
+                slot.face:SetEnabled(not fight)
+                slot.caption:SetText(hero.job)
+                local text = raid and ("Lv "..level) or (power.." Pwr    "..guard.." Grd")
+                if not fight then text = (raid and "" or "Gear   ")..worn.." / 4" end
+                slot.detail:SetText(text)
+                slot.detail:SetTextColor(unpack(worn<4 and coral or W.cream))
             else
-                slot.face:Hide()
+                slot.caption:SetText("Empty")
+                slot.detail:SetText("")
             end
         end
+    end
+    return panel
+end
+
+function ns.BuildArena(p, navigate, armory)
+    local mode, stage, fight, editing, note, speed, elapsed, entered
+    local clock = CreateFrame("Frame")
+    ns.ArenaTimer = clock
+    local function stop()
+        clock:SetScript("OnUpdate",nil)
+        elapsed = 0
+    end
+    function p:Reset()
+        stop()
+        mode, stage, fight, editing, note, speed, entered = "dungeon",nil,nil,false,nil,1,{}
+    end
+    p:Reset()
+    local function team(db)
+        return mode=="raid" and db.raidTeam or db.team
+    end
+    local function cleared(db)
+        return mode=="raid" and db.raidCleared or db.cleared
+    end
+    local function refresh(message)
+        note = message
+        ns.Book.Refresh()
+    end
+    local function switch(to)
+        mode, stage = to,nil
+        refresh()
+    end
+    local function reward(value, currency)
+        return "+"..value..(currency=="coins" and " Coins" or " Dust")
+    end
+    local function victoryReward()
+        local text = reward(fight.reward, fight.currency)
+        if fight.mode=="raid" then
+            text = text.."     •     "..(fight.currency=="coins" and
+                "Daily raid reward" or "Daily Coins already claimed")
+        end
+        return text
+    end
+
+    -- The timer is active only during one player-started encounter. No
+    -- background runs are queued. Changing collections cancels this timer.
+    local function tick(_,delta)
+        if not fight or fight.db~=ns.Current() then stop() return end
+        elapsed = elapsed + delta*speed
+        if elapsed < 1 then return end
+        elapsed = math.min(.99,elapsed-1)
+        local ok,err = A.Step(fight)
+        if not ok then
+            stop()
+            fight = nil
+            refresh(err)
+            return
+        end
+        for key,total in pairs(fight.totals) do
+            fight.totals[key] = total + fight.last[key]
+        end
+        if fight.status~="active" then
+            stop()
+            if fight.status=="won" then W.PullSound(4) end
+            if not p:IsVisible() then
+                local text = fight.status=="won" and ("Victory! "..victoryReward()) or "Defeat"
+                ns.Message((ns.trial and "Test Arena   " or "Arena   ")..text)
+            end
+        end
+        if p:IsVisible() or fight.status~="active" then ns.Book.Refresh() end
+    end
+    local function start()
+        local result,err = A.Start(ns.Current(),stage,mode)
+        if not result then refresh(err) return end
+        fight,elapsed = result,0
+        fight.totals = {damage=0, blocked=0, healed=0, taken=0}
+        W.Sound("IG_ABILITY_PAGE_TURN")
+        clock:SetScript("OnUpdate",tick)
+        refresh()
+    end
+    local function leave(delta)
+        stop()
+        fight,stage = nil,stage+delta
+        refresh()
+    end
+
+    local editor = teamEditor(p, function(id)
+        if not id then refresh() return end
+        local _,err = A.Toggle(ns.Current(),id,mode)
+        refresh(err)
+    end, function() editing=false refresh() end)
+
+    local scene = W.Frame(p,0,0,960,666)
+    W.Image(scene,"Arena",12,79,936,529,"BACKGROUND",-5)
+    W.Fill(scene,12,79,936,57,.018,.035,.075,.85)
+    W.Fill(scene,12,136,936,1,.77,.59,.29,.6)
+    W.Fill(scene,12,137,936,62,.02,.04,.08,.65)
+    W.Fill(scene,12,445,936,163,.012,.033,.071,.95)
+    W.Fill(scene,12,444,936,1,.84,.68,.39,.75)
+    local heading = W.Text(scene,"",268,86,424,42,21,W.gold)
+    local teamHP = health(scene,39,351,W.mint)
+    local enemyHP = health(scene,685,237,coral)
+    local incoming = W.Text(scene,"",408,146,265,41,17,coral)
+    local enemy = W.Card(scene,751,217,168)
+    local squads = {dungeon=formation(scene,5,armory),raid=formation(scene,20,armory)}
+    W.Text(scene,"VS",695,285,53,47,21,W.gold)
+
+    local lobby = W.Frame(scene,0,0,960,666)
+    local dungeon = W.Button(lobby,"Dungeon",36,90,106,35,function() switch("dungeon") end)
+    local raid = W.Button(lobby,"Raid",149,90,91,35,function() switch("raid") end)
+    local prev = W.Button(lobby,"<",733,90,39,35,function() stage=stage-1 refresh() end,17)
+    local number = W.Text(lobby,"",775,90,104,35,16,W.cream)
+    local nextStage = W.Button(lobby,">",882,90,39,35,function() stage=stage+1 refresh() end,17)
+    local counts = {}
+    for i,job in ipairs(roles) do
+        counts[job] = W.Text(lobby,"",35+(i-1)*106,457,106,30,15,colors[job],"LEFT")
+    end
+    local pieces = W.Text(lobby,"",569,457,116,30,15,W.cream,"LEFT")
+    local prize = W.Text(lobby,"",689,457,232,30,16,W.gold,"RIGHT")
+    local help = W.Text(lobby,"",37,491,884,39,15,W.muted,"LEFT",true)
+    local edit = W.Button(lobby,"Edit team",37,545,115,40,function()
+        editing=true
+        editor:Begin()
+        refresh()
+    end)
+    local pick = W.Button(lobby,"Auto-pick",162,545,114,40,function()
+        A.Auto(ns.Current(),mode)
+        refresh()
+    end)
+    local equip = W.Button(lobby,"Equip team",286,545,125,40,function()
+        local db = ns.Current()
+        local n = E.EquipTeam(db,team(db))
+        refresh(n==0 and "No spare pieces fit. Get gear packs or remove equipment from your other heroes." or nil)
+    end)
+    local remove = W.Button(lobby,"Unequip team",421,545,139,40,function()
+        local db = ns.Current()
+        E.UnequipTeam(db,team(db))
+        refresh("Items returned to your inventory. Equip team fills empty slots using your best free items.")
+    end)
+    local boost = W.Button(lobby,"Test level 7",570,545,134,40,ns.Veteran,14)
+    local shop = W.Button(lobby,"Get packs",570,545,134,40,function() navigate("packs") end)
+    local launch = W.Button(lobby,"Start battle",714,545,208,40,start,17)
+    launch.label:SetTextColor(unpack(W.mint))
+    local sample = W.Button(lobby,"Try sample team",714,545,208,40,ns.Spar,16)
+
+    -- If the lobby stays open over reset, update the displayed payout.
+    -- Only run this check while the claimed raid reward is visible.
+    local sinceCheck = 0
+    local function checkReset(_, delta)
+        sinceCheck = sinceCheck + delta
+        if sinceCheck < 1 then return end
+        sinceCheck = 0
+        if A.RaidReady(ns.Current()) then ns.Book.Refresh() end
+    end
+
+    local function showLobby(db,unique,boss)
+        local list = team(db)
+        local raidMode = mode=="raid"
+        local size, worn = A.Size(mode),0
+        local need, have = A.Required(mode), A.Counts(db,mode)
+        local available = {}
+        for _, job in ipairs(roles) do available[job] = 0 end
+        for _,card in ipairs(ns.Cards) do
+            if db.cards[card.id] then available[card.job]=available[card.job]+1 end
+        end
+        local sufficient,full = true,true
+        for _,job in ipairs(roles) do
+            if available[job]<need[job] then sufficient=false end
+            if have[job]~=need[job] then full=false end
+            counts[job]:SetText(job.."   "..have[job].." / "..need[job])
+        end
+        for _,id in ipairs(list) do worn=worn+E.GearCount(db,id) end
+        local ready = full and worn==4*size
+        prev:Available(stage>1)
+        nextStage:Available(stage<A.STAGES and stage<=cleared(db))
+        number:SetText(stage.." / "..A.STAGES)
+        dungeon.label:SetTextColor(unpack(raidMode and W.muted or W.mint))
+        raid.label:SetTextColor(unpack(raidMode and W.mint or W.muted))
+        pieces:SetText("Gear   "..worn.." / "..(4*size))
+        pieces:SetTextColor(unpack(worn==4*size and W.mint or W.cream))
+        local value, currency = A.Reward(db, stage, mode)
+        local claimed = raidMode and currency=="dust"
+        local caption = raidMode and (claimed and "Daily claimed" or "Daily win") or "Each win"
+        prize:SetText(caption.."   "..reward(value, currency))
+        lobby:SetScript("OnUpdate",claimed and checkReset or nil)
+        edit:Available(unique>0)
+        pick:Available(unique>0)
+        equip:Available(#list>0 and worn<4*#list)
+        remove:Available(worn>0)
+        sample:SetShown(not sufficient)
+        launch:SetShown(sufficient)
+        launch:Available(ready)
+        boost:SetShown(ns.trial~=nil)
+        shop:SetShown(not ns.trial)
+        local stats = A.Summary(db,mode)
+        local message
+        if not sufficient then
+            message = "Collect the missing roles or try a temporary sample team."
+        elseif not full then
+            message = "Choose the missing roles in Edit team or fill the team with Auto-pick."
+        elseif not ready then
+            message = "Every hero needs a weapon, armor, trinket and relic. Equip team fills empty slots. Click a hero to change gear."
+        else
+            message = "Opening damage  "..stats.attack.."    •    Block  "..stats.block..
+                "    •    Healing  "..stats.heal.."    •    Enrage on round "..A.ENRAGE..
+                "\nMelee adds block. Casters surge every third round. Hunters deal 20% more damage below 30% boss health."
+        end
+        help:SetText(note or message)
+        teamHP("Team health",stats.maxHP,stats.maxHP)
+        enemyHP("Boss health",boss.maxHP,boss.maxHP)
+        incoming:SetTextColor(unpack(coral))
+        incoming:SetText("Boss opens for "..boss.hits[1])
+    end
+
+    local battle = W.Frame(scene,0,0,960,666)
+    local round = W.Text(battle,"",36,88,228,39,17,W.mint,"LEFT")
+    local enrage = W.Text(battle,"",690,88,232,39,16,W.gold,"RIGHT")
+    local values = {}
+    local fields = {
+        {"Damage","damage",colors.Melee}, {"Blocked","blocked",colors.Tank},
+        {"Healed","healed",colors.Healer}, {"Taken","taken",coral},
+    }
+    for i,field in ipairs(fields) do
+        local x = 33+(i-1)*228
+        W.Text(battle,field[1],x,453,133,33,16,field[3],"LEFT")
+        values[field[2]] = W.Text(battle,"",x+123,453,78,33,19,W.cream,"RIGHT")
+        if i<4 then W.Fill(battle,x+214,460,1,20,.75,.6,.35,.55) end
+    end
+    local progress = W.Text(battle,"",36,491,888,39,17,W.mint)
+    local moving = W.Frame(battle,0,0,960,666)
+    local speedButton = W.Button(moving,"",269,545,202,39,function()
+        speed = speed==1 and 3 or 1
+        refresh()
+    end)
+    W.Button(moving,"Retreat",489,545,202,39,function() leave(0) end)
+    local ending = W.Frame(battle,0,0,960,666)
+    W.Button(ending,"Back to team",161,545,201,39,function() leave(0) end)
+    W.Button(ending,"Rematch",379,545,201,39,start)
+    local advance = W.Button(ending,"Next stage",597,545,201,39,function() leave(1) end)
+    local function showBattle()
+        local ongoing = fight.status=="active"
+        local isRaid = mode=="raid"
+        local stats = ongoing and fight.last or fight.totals
+        teamHP("Team health",fight.hp,fight.maxHP)
+        enemyHP("Boss health",fight.enemyHP,fight.enemyMaxHP)
+        incoming:SetText(ongoing and ("Incoming   "..fight.incoming.." damage") or "Battle totals")
+        incoming:SetTextColor(unpack(ongoing and coral or W.gold))
+        round:SetText((isRaid and "Raid" or "Dungeon").."    /    Round "..fight.turn)
+        local angry = fight.turn>=A.ENRAGE
+        enrage:SetText(angry and "Enraged" or ("Enrage on round "..A.ENRAGE))
+        enrage:SetTextColor(unpack(angry and coral or W.gold))
+        for key,text in pairs(values) do text:SetText(tostring(stats[key])) end
+        moving:SetShown(ongoing)
+        ending:SetShown(not ongoing)
+        clock.interval = 1/speed
+        if ongoing then
+            speedButton.label:SetText("Speed   "..speed.."x")
+            local cast = fight.casterReady and ("Caster surge +"..fight.casterBonus)
+                or ("Caster surge on round "..(fight.turn + 3 - fight.turn % 3))
+            local hunt = fight.hunterReady and ("Hunter bonus +"..fight.hunterBonus)
+                or "Hunter bonus below 30%"
+            progress:SetText("Next hit  "..fight.attack.."   •   "..cast.."   •   "..hunt..
+                "   •   Melee block  "..fight.meleeBlock)
+            progress:SetTextColor(unpack(W.mint))
+        else
+            local won = fight.status=="won"
+            progress:SetText(won and ("Victory!     •     "..victoryReward()) or
+                "Defeat    •    Upgrade your heroes and gear in the Forge, then try again.")
+            progress:SetTextColor(unpack(won and W.gold or coral))
+            advance:Available(won and stage<A.STAGES)
+        end
+    end
+
+    function p:Update(db,unique)
+        editor:SetShown(editing)
+        scene:SetShown(not editing)
+        if editing then editor:Refresh(db,mode,team(db),note) return end
+        if not entered[mode] and #team(db)==0 and unique>0 then
+            A.Auto(db,mode)
+            entered[mode]=true
+        end
+        stage = stage or math.min(A.STAGES,cleared(db)+1)
+        local boss = A.Stage(stage,mode)
+        heading:SetText(ns.Chapters[stage])
+        enemy:Display(boss.enemy,1,false,false,false,false,"BOSS")
+        for name,group in pairs(squads) do group:SetShown(mode==name) end
+        squads[mode]:Refresh(db,team(db),fight)
+        lobby:SetShown(not fight)
+        battle:SetShown(fight~=nil)
+        if fight then showBattle() else showLobby(db,unique,boss) end
     end
     return p
 end

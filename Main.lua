@@ -9,6 +9,7 @@ local foreverChapters = {
     "Blackrock Depths", "Shaper's Terrace", "Krol'dok Stronghold",
     "Barrow Deeps", "The Drowned City", "Ruins of Lordaeron",
     "Upper Blackrock Spire", "Excavation Site: Wetlands", "Blackmaw Hold",
+    "Mythic heroes",
 }
 local interface = select(4, GetBuildInfo())
 ns.forever = interface >= 16000 and interface < 20000
@@ -34,27 +35,60 @@ function ns.Test()
     Engine.Grant(ns.trial, "dungeon", 3)
     Engine.Grant(ns.trial, "raid", 3)
     Engine.Grant(ns.trial, "gear", 3)
+    Engine.Grant(ns.trial, "weapon", 3)
     ns.trial.coins = ns.trial.coins + 600
     ns.Book.Show("packs")
 end
 
--- Supply a starter team and spare copies so the whole upgrade loop can
--- be tried without a kill. Never change the live team or repeat a payout.
-function ns.Spar()
+-- A separate sample roster lets players compare fresh and upgraded teams.
+-- Extra gear copies cover every slot even if the two rosters do not overlap.
+local function supply(level)
     if not ns.trial then ns.Test() end
     local db = ns.trial
     for _, roster in ipairs({ ns.Cards, ns.Gear }) do
-        for i, card in ipairs(roster) do
-            if card.gear or i % 3 == 0 then
-                db.cards[card.id] = math.max(3, db.cards[card.id] or 0)
-                db.levels[card.id] = db.levels[card.id] or 1
-                if db.wish == card.id then db.wish = nil end
+        for _, card in ipairs(roster) do
+            if not card.raidOnly then
+                db.cards[card.id] = math.max(card.gear and 6 or 3, db.cards[card.id] or 0)
+            end
+            -- A level boost also applies to Mythics already in this trial.
+            if db.cards[card.id] then
+                db.levels[card.id] = math.max(level, db.levels[card.id] or 1)
             end
         end
     end
+    db.wish = nil
     if #db.team < 5 then ns.Arena.Auto(db) end
     if #db.raidTeam < 20 then ns.Arena.Auto(db, "raid") end
+    Engine.EquipTeam(db, db.team)
+    Engine.EquipTeam(db, db.raidTeam)
     ns.Book.Show("arena")
+end
+
+function ns.Spar() supply(1) end
+function ns.Veteran() supply(7) end
+
+-- Supply a dungeon party with five complete sets in the temporary book.
+-- Leave any additional copies worn by the rest of the test roster in place.
+function ns.TestSets()
+    if not ns.trial then ns.Test() end
+    local db = ns.trial
+    ns.Book.Reset()
+    db.team = {}
+    for _, hero in ipairs(ns.Cards) do
+        local set = ns.Sets[hero.id]
+        if set then
+            db.team[#db.team + 1] = hero.id
+            db.cards[hero.id] = db.cards[hero.id] or 1
+            for _, slot in ipairs(ns.Slots) do
+                local id = set[slot]
+                if (db.equipped[hero.id] or {})[slot] ~= id then
+                    db.cards[id] = math.max(db.cards[id] or 0, Engine.Used(db, id) + 1)
+                    Engine.Equip(db, hero.id, id)
+                end
+            end
+        end
+    end
+    ns.Book.ShowSets()
 end
 
 function ns.Live()
@@ -84,6 +118,16 @@ function ns.TestBonus()
     ns.Book.Show("packs")
 end
 
+-- Only the temporary collection can prime either Mythic roll.
+function ns.TestMythic()
+    if not ns.trial then ns.Test() end
+    for _, kind in ipairs({"raid","weapon"}) do
+        if ns.trial.packs[kind]==0 then Engine.Grant(ns.trial,kind) end
+    end
+    ns.trial.mythicPreview = {raid=true,weapon=true}
+    ns.Book.Show("packs")
+end
+
 local function command(input)
     local cmd = string.lower(input:match("^%s*(%S*)"))
     if cmd == "" then
@@ -94,6 +138,14 @@ local function command(input)
         ns.Book.Show("packs")
     elseif cmd == "spar" then
         ns.Spar()
+    elseif cmd == "veteran" then
+        ns.Veteran()
+    elseif cmd == "mythic" then
+        ns.TestMythic()
+    elseif cmd == "sets" then
+        ns.TestSets()
+    elseif cmd == "minimap" and ns.Minimap then
+        ns.Minimap.Reset()
     elseif cmd == "bonus" then
         ns.TestBonus()
     elseif cmd == "test" then
@@ -103,9 +155,11 @@ local function command(input)
     else
         message("/vof toggles the book. /vof shop buys and opens packs.")
         message("/vof forge upgrades cards. /vof armory equips gear. /vof arena opens solo battles.")
-        message("/vof spar lets you try the Arena and Forge with temporary cards.")
+        message("/vof spar gives temporary geared teams. /vof veteran boosts your test roster to level 7.")
         message("/vof test adds temporary packs. /vof live leaves testing and discards test cards.")
-        message("/vof bonus sets up a temporary pack with a wish bonus and a guaranteed Legendary.")
+        message("/vof bonus tests a wish and a Legendary. /vof mythic tests a Mythic hero and weapon.")
+        message("/vof sets gives you five temporary Mythic heroes wearing their full sets.")
+        message("/vof minimap resets the minimap button position.")
     end
 end
 
@@ -132,6 +186,7 @@ events:SetScript("OnEvent", function(self, event, id, _, _, _, success)
     SlashCmdList.VAULTOFFABLES = command
     self:RegisterEvent("ENCOUNTER_END")
     self:RegisterEvent("BOSS_KILL")
+    if ns.Minimap then ns.Minimap.Start() end
     if ns.forever then
         ns.ZF.Start(function(encounterID) reward("BOSS_KILL", encounterID) end)
     end

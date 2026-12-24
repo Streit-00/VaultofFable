@@ -1,7 +1,7 @@
 ## Interface: 16001, 120107
 ## Title: Vault of Fables
-## Notes: Earn Coins from bosses, collect cards, forge upgrades and challenge the solo Arena. Type /vof or /vof spar.
-## Version: 1.2.0
+## Notes: Earn Coins from bosses, collect cards, forge upgrades and lead a team in automatic Arena battles. Type /vof or /vof spar.
+## Version: 1.4.0
 ## SavedVariables: VaultOfFablesDB
 ## IconTexture: Interface\AddOns\VaultOfFables\Art\Seal
 ## Category: Collections
@@ -16,4 +16,5 @@ Armory.lua
 ArenaView.lua
 Book.lua
 ZulFarrak.lua
+Minimap.lua
 Main.lua
